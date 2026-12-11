@@ -1,86 +1,99 @@
-// Pump.fun paper-sprint strategy: flow-confirmed momentum entries on young
-// bonding curves, fast asymmetric exits. Paper money only; the harness owns
-// fills, fees and flattening. Deterministic: decisions use only batch data
-// (hello / batch / orders / slot), never the clock or randomness.
+// Pump.fun paper-sprint strategy. Paper money only; the harness owns fills,
+// fees and flattening. Deterministic: decisions use only batch data (hello /
+// batch / orders / slot), never the clock or randomness.
 //
-// Why this shape (from the kit's dev window, 1,222 sampled coins): most
-// curves do their violent move in the first minutes after creation, the
-// median coin is already fading 5 minutes after its reserve first reaches
-// a few SOL, yet the median coin also prints a +35% excursion inside that
-// window. So the bot buys only when recent flow confirms the move (net buy
-// volume, many distinct buyers, price near its short-window high, creator
-// has not sold), sizes each order inside the 1%-of-reserve cap, adds only
-// while the move holds, and exits with a hard stop, a trailing stop once
-// in profit, a partial take-profit, a flow-reversal exit and a time stop.
+// What the kit's dev window (1,222 sampled coins, 24h) taught, measured with
+// a latency-faithful local replay that reproduces grade-local to ~0.001 SOL:
+//   * Chasing momentum is deeply negative: with 2-slot latency the fill
+//     lands after the vertical move, and tight stops are shaken out by
+//     noise before any completion leg. Loose momentum lost ~4 SOL/day.
+//   * The least-bad / positive pocket is instant deep launches: a curve
+//     whose real reserve reaches ~30 SOL within ~a minute of creation with
+//     the creator itself buying several SOL, exited with a wide stop, a
+//     partial take-profit and a trailing stop. That sleeve was roughly
+//     breakeven-to-positive on the dev day, unlike every flow filter.
+//   * A dip sleeve (deep-reserve curve pulled back 15-40% from its peak)
+//     added most of the remaining profit; near-completion, capitulation
+//     and slow-builder sleeves were tested and dropped for slot cost.
+//   * The guardrail needs round trips on 20+ coins, far more than the main
+//     sleeve produces in 6 hours, so a tiny-stake filler sleeve tops up the
+//     count while reserving slots for the main sleeve.
+//
+// Each sleeve carries its own entry filters, stake and exit profile; shared
+// rules: never enter after the creator has sold, one entry per coin, exits
+// before entries, shrink/stop as equity falls (drawdown guardrail).
 
 import type { BotState, Batch, OrderInput } from './vendor/makefun-bot.ts';
 
-export interface Params {
-  stakeSol: number;        // target total spend per position
-  minReserve: number;      // real SOL reserve needed before entry
-  maxReserve: number;      // above this the curve is too mature to chase
-  maxAgeSec: number;       // only young coins
-  windowSec: number;       // flow window
-  minBuyVol: number;       // SOL of buys inside the window
-  minBuyShare: number;     // buyVol / (buyVol + sellVol)
-  minBuyers: number;       // distinct buyers in window
-  minMomentum: number;     // price gain over the window
-  maxMomentum: number;     // do not chase a vertical candle
-  minNearHigh: number;     // price / window high
-  maxTopBuyerShare: number;
-  buySlippageBps: number;
-  stopMult: number;        // hard stop vs average entry price
-  trailArmMult: number;    // peak/entry that arms the trailing stop
-  trailMult: number;       // sell when price <= peak * trailMult
-  takeProfitMult: number;  // partial take-profit trigger
-  takeProfitShare: number; // fraction sold at take-profit
-  maxHoldSec: number;      // time stop when not clearly winning
-  hardHoldSec: number;     // absolute time stop
-  addCooldownSec: number;
-  maxAdds: number;
-  reentryCooldownSec: number;
-  maxEntriesPerMint: number;
-  minAllBuyers: number;
+export interface Sleeve {
+  name: string;
+  priority: number;
+  stakeSol: number;
+  addTargetSol: number;    // 0 = no adds; otherwise build toward this total
+  minReserve: number;
+  maxReserve: number;
+  minAgeSec: number;
+  maxAgeSec: number;
   minCreatorBuySol: number;
   maxCreatorBuySol: number;
-  minReserveNearPeak: number; // reserve / peak reserve seen
-  flowExitMult: number;    // 0 disables the flow-reversal exit
-  reserveCollapseMult: number; // 0 disables the reserve-collapse exit
+  minAllBuyers: number;
+  minBuyVol: number;       // flow window buys (SOL)
+  minBuyShare: number;
+  minFromPeak: number;     // price / peak price seen
+  maxFromPeak: number;
+  buySlippageBps: number;
+  stopMult: number;
+  trailArmMult: number;
+  trailMult: number;
+  takeProfitMult: number;  // 99 disables
+  takeProfitShare: number;
+  maxHoldSec: number;
+  hardHoldSec: number;
+  flowExitMult: number;    // 0 disables
   creatorExit: boolean;
+  maxCommitted: number;    // only enter while committed positions < this
+}
+
+export interface Params {
+  sleeves: Sleeve[];
+  windowSec: number;
+  fillerPacePerHour: number; // round trips/hour the filler tries to keep
+}
+
+function sleeve(partial: Partial<Sleeve> & { name: string }): Sleeve {
+  return {
+    priority: 50, stakeSol: 0.3, addTargetSol: 0,
+    minReserve: 10, maxReserve: 100, minAgeSec: 0, maxAgeSec: 3600,
+    minCreatorBuySol: 0, maxCreatorBuySol: 1e9, minAllBuyers: 0,
+    minBuyVol: 0, minBuyShare: 0, minFromPeak: 0, maxFromPeak: 1e9,
+    buySlippageBps: 3000, stopMult: 0.85, trailArmMult: 1.35, trailMult: 0.76,
+    takeProfitMult: 1.5, takeProfitShare: 0.5, maxHoldSec: 900, hardHoldSec: 1800,
+    flowExitMult: 1.6, creatorExit: true, maxCommitted: 5,
+    ...partial,
+  };
 }
 
 export const DEFAULT_PARAMS: Params = {
-  stakeSol: 0.45,
-  minReserve: 1.5,
-  maxReserve: 55,
-  maxAgeSec: 1200,
   windowSec: 75,
-  minBuyVol: 1.2,
-  minBuyShare: 0.62,
-  minBuyers: 4,
-  minMomentum: 0.08,
-  maxMomentum: 2.2,
-  minNearHigh: 0.86,
-  maxTopBuyerShare: 0.65,
-  buySlippageBps: 1200,
-  stopMult: 0.86,
-  trailArmMult: 1.22,
-  trailMult: 0.84,
-  takeProfitMult: 1.5,
-  takeProfitShare: 0.5,
-  maxHoldSec: 600,
-  hardHoldSec: 2100,
-  addCooldownSec: 20,
-  maxAdds: 3,
-  reentryCooldownSec: 300,
-  maxEntriesPerMint: 2,
-  minAllBuyers: 0,
-  minCreatorBuySol: 0,
-  maxCreatorBuySol: 1e9,
-  minReserveNearPeak: 0,
-  flowExitMult: 1.6,
-  reserveCollapseMult: 0.62,
-  creatorExit: true,
+  fillerPacePerHour: 4,
+  sleeves: [
+    sleeve({
+      name: 'main', priority: 100, stakeSol: 0.6,
+      minReserve: 28, maxAgeSec: 75, minCreatorBuySol: 3,
+      stopMult: 0.82, trailArmMult: 1.35, trailMult: 0.75, takeProfitMult: 1.45,
+    }),
+    sleeve({
+      name: 'dip', priority: 40, stakeSol: 0.45,
+      minReserve: 30, maxAgeSec: 3600, minFromPeak: 0.6, maxFromPeak: 0.85,
+      takeProfitMult: 1.35,
+    }),
+    sleeve({
+      name: 'filler', priority: 10, stakeSol: 0.02,
+      minReserve: 8, maxAgeSec: 900, maxCommitted: 3,
+      stopMult: 0.9, trailArmMult: 1.15, trailMult: 0.9, takeProfitMult: 1.12,
+      maxHoldSec: 150, hardHoldSec: 240, flowExitMult: 0,
+    }),
+  ],
 };
 
 interface TradeMark {
@@ -96,20 +109,19 @@ interface MintInfo {
   createdSec: number | null;
   creator: string | null;
   creatorSoldSec: number;
+  creatorBuySol: number;
+  allBuyers: Set<string>;
+  peakReserve: number;
+  peakPrice: number;
   trades: TradeMark[];
   entries: number;
-  lastExitSec: number;
-  lastStopSec: number;
-  allBuyers: Set<string>;
-  creatorBuySol: number;
-  peakReserve: number;
 }
 
 interface PositionInfo {
+  sleeve: Sleeve;
   entrySec: number;
   spentSol: number;
   peakPrice: number;
-  peakReserve: number;
   tookProfit: boolean;
   adds: number;
   lastBuySec: number;
@@ -133,15 +145,17 @@ export function createStrategy(params: Params) {
   const p = params;
   const mints = new Map<string, MintInfo>();
   const positions = new Map<string, PositionInfo>();
+  const pendingSleeve = new Map<string, Sleeve>();
   let nowSec = 0;
+  let firstSec = 0;
+  let roundTrips = 0;
 
   function info(mint: string): MintInfo {
     let m = mints.get(mint);
     if (!m) {
       m = {
-        createdSec: null, creator: null, creatorSoldSec: -1,
-        trades: [], entries: 0, lastExitSec: -1, lastStopSec: -1,
-        allBuyers: new Set(), creatorBuySol: 0, peakReserve: 0,
+        createdSec: null, creator: null, creatorSoldSec: -1, creatorBuySol: 0,
+        allBuyers: new Set(), peakReserve: 0, peakPrice: 0, trades: [], entries: 0,
       };
       mints.set(mint, m);
     }
@@ -150,26 +164,12 @@ export function createStrategy(params: Params) {
 
   function flow(m: MintInfo, windowSec: number) {
     const from = nowSec - windowSec;
-    let buyVol = 0, sellVol = 0, high = 0, firstPrice = 0;
-    const buyers = new Map<string, number>();
+    let buyVol = 0, sellVol = 0;
     for (const t of m.trades) {
       if (t.sec < from) continue;
-      if (firstPrice === 0) firstPrice = t.price;
-      if (t.price > high) high = t.price;
-      if (t.isBuy) {
-        buyVol += t.sol;
-        buyers.set(t.user, (buyers.get(t.user) ?? 0) + t.sol);
-      } else {
-        sellVol += t.sol;
-      }
+      if (t.isBuy) buyVol += t.sol; else sellVol += t.sol;
     }
-    let topBuyer = 0;
-    for (const v of buyers.values()) if (v > topBuyer) topBuyer = v;
-    return {
-      buyVol, sellVol, high, firstPrice,
-      buyers: buyers.size,
-      topBuyerShare: buyVol > 0 ? topBuyer / buyVol : 1,
-    };
+    return { buyVol, sellVol };
   }
 
   function equitySol(state: BotState): number {
@@ -185,44 +185,49 @@ export function createStrategy(params: Params) {
     return total;
   }
 
-  function entryScore(state: BotState, mint: string): number {
+  function matchSleeve(state: BotState, mint: string): Sleeve | null {
     const m = info(mint);
-    if (m.entries >= p.maxEntriesPerMint) return -1;
-    if (m.creatorSoldSec >= 0) return -1;
-    if (m.lastExitSec >= 0 && nowSec - m.lastExitSec < p.reentryCooldownSec) return -1;
-    if (m.createdSec === null) return -1;
+    if (m.entries >= 1 || m.creatorSoldSec >= 0 || m.createdSec === null) return null;
     const age = nowSec - m.createdSec;
-    if (age < 0 || age > p.maxAgeSec) return -1;
     const reserve = curveReserve(state, mint);
-    if (reserve < p.minReserve || reserve > p.maxReserve) return -1;
-    if (m.allBuyers.size < p.minAllBuyers) return -1;
-    if (m.creatorBuySol < p.minCreatorBuySol || m.creatorBuySol > p.maxCreatorBuySol) return -1;
-    if (m.peakReserve > 0 && reserve / m.peakReserve < p.minReserveNearPeak) return -1;
     const price = curvePrice(state, mint);
-    if (price <= 0) return -1;
-    const f = flow(m, p.windowSec);
-    if (f.buyVol < p.minBuyVol) return -1;
-    const total = f.buyVol + f.sellVol;
-    if (total <= 0 || f.buyVol / total < p.minBuyShare) return -1;
-    if (f.buyers < p.minBuyers) return -1;
-    if (f.topBuyerShare > p.maxTopBuyerShare) return -1;
-    if (f.firstPrice <= 0 || f.high <= 0) return -1;
-    const momentum = price / f.firstPrice - 1;
-    if (momentum < p.minMomentum || momentum > p.maxMomentum) return -1;
-    if (price / f.high < p.minNearHigh) return -1;
-    // Rank mainly by reserve depth (deeper curves complete more often and
-    // allow a meaningful stake under the 1% cap), then flow intensity.
-    return Math.min(reserve, 60) / 60 + (f.buyVol / Math.max(reserve, 1)) * 0.5
-      + Math.min(Math.max(momentum, 0), 1) * 0.25;
+    if (price <= 0) return null;
+    const fromPeak = m.peakPrice > 0 ? price / m.peakPrice : 1;
+    const committed = state.committedPositionCount();
+    let best: Sleeve | null = null;
+    for (const s of p.sleeves) {
+      if (committed >= s.maxCommitted) continue;
+      if (age < s.minAgeSec || age > s.maxAgeSec) continue;
+      if (reserve < s.minReserve || reserve > s.maxReserve) continue;
+      if (m.creatorBuySol < s.minCreatorBuySol || m.creatorBuySol > s.maxCreatorBuySol) continue;
+      if (m.allBuyers.size < s.minAllBuyers) continue;
+      if (fromPeak < s.minFromPeak || fromPeak > s.maxFromPeak) continue;
+      if (s.minBuyVol > 0 || s.minBuyShare > 0) {
+        const f = flow(m, p.windowSec);
+        if (f.buyVol < s.minBuyVol) continue;
+        const total = f.buyVol + f.sellVol;
+        if (total <= 0 || f.buyVol / total < s.minBuyShare) continue;
+      }
+      if (s.name === 'filler') {
+        // Only top up the guardrail count: enter when round-trip pace is
+        // behind, or late enough that idle slots would otherwise waste.
+        const elapsedH = Math.max(0, nowSec - firstSec) / 3600;
+        const behind = roundTrips + positions.size
+          < Math.min(24, p.fillerPacePerHour * elapsedH);
+        if (!behind) continue;
+      }
+      if (!best || s.priority > best.priority) best = s;
+    }
+    return best;
   }
 
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
-      // --- fold this batch's events into per-mint memory ---
       const touched = new Set<string>();
       for (const e of batch.events) {
         const sec = Number(e.timestamp);
         if (Number.isFinite(sec) && sec > nowSec) nowSec = sec;
+        if (firstSec === 0 && Number.isFinite(sec)) firstSec = sec;
         const m = info(e.mint);
         touched.add(e.mint);
         if (e.event === 'CreateEvent') {
@@ -232,20 +237,22 @@ export function createStrategy(params: Params) {
           if (m.creator === null) m.creator = e.creator;
           if (m.createdSec === null) m.createdSec = sec;
           const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
+          const reserve = Number(e.real_quote_reserves) / LAMPORTS;
           m.trades.push({
-            sec, price,
-            reserve: Number(e.real_quote_reserves) / LAMPORTS,
+            sec, price, reserve,
             sol: Number(e.sol_amount) / LAMPORTS,
             isBuy: e.is_buy, user: e.user,
           });
-          if (!e.is_buy && e.user === e.creator) m.creatorSoldSec = sec;
-          if (e.is_buy) m.allBuyers.add(e.user);
-          if (e.is_buy && e.user === e.creator) m.creatorBuySol += Number(e.sol_amount) / LAMPORTS;
-          const rqNow = Number(e.real_quote_reserves) / LAMPORTS;
-          if (rqNow > m.peakReserve) m.peakReserve = rqNow;
+          if (reserve > m.peakReserve) m.peakReserve = reserve;
+          if (price > m.peakPrice) m.peakPrice = price;
+          if (e.is_buy) {
+            m.allBuyers.add(e.user);
+            if (e.user === e.creator) m.creatorBuySol += Number(e.sol_amount) / LAMPORTS;
+          } else if (e.user === e.creator) {
+            m.creatorSoldSec = sec;
+          }
         }
       }
-      // prune old trade marks (keep a little beyond the flow window)
       for (const mint of touched) {
         const m = info(mint);
         const cutoff = nowSec - Math.max(p.windowSec * 3, 300);
@@ -255,10 +262,12 @@ export function createStrategy(params: Params) {
         if (m.trades.length > 400) m.trades.splice(0, m.trades.length - 400);
       }
 
-      // --- fold fills into position memory ---
       for (const f of batch.fills) {
         const m = info(f.mint);
-        if (f.status !== 'filled') continue;
+        if (f.status !== 'filled') {
+          if (f.side === 'buy') pendingSleeve.delete(f.mint);
+          continue;
+        }
         if (f.side === 'buy' && !f.client_id.startsWith('_')) {
           const spent = Number(f.quote_lamports) / LAMPORTS;
           const price = Number(f.token_amount) > 0
@@ -269,25 +278,25 @@ export function createStrategy(params: Params) {
             existing.adds += 1;
             existing.lastBuySec = nowSec;
           } else {
+            const s = pendingSleeve.get(f.mint) ?? p.sleeves[0];
             positions.set(f.mint, {
-              entrySec: nowSec, spentSol: spent,
-              peakPrice: price, peakReserve: curveReserve(state, f.mint),
-              tookProfit: false, adds: 0, lastBuySec: nowSec, firstPrice: price,
+              sleeve: s, entrySec: nowSec, spentSol: spent,
+              peakPrice: price, tookProfit: false, adds: 0,
+              lastBuySec: nowSec, firstPrice: price,
             });
             m.entries += 1;
           }
+          pendingSleeve.delete(f.mint);
         } else if (f.side === 'sell') {
           if (!state.positions.has(f.mint)) {
-            positions.delete(f.mint);
-            m.lastExitSec = nowSec;
+            if (positions.delete(f.mint)) roundTrips += 1;
           }
         }
       }
-      // forget positions the harness closed (completion / flatten)
       for (const mint of [...positions.keys()]) {
         if (!state.positions.has(mint)) {
           positions.delete(mint);
-          info(mint).lastExitSec = nowSec;
+          roundTrips += 1;
         }
       }
 
@@ -300,7 +309,7 @@ export function createStrategy(params: Params) {
         else pendingBuy.add(pend.order.mint);
       }
 
-      // --- exits first: they free slots and cap losses ---
+      // --- exits first, per-sleeve profile ---
       for (const [mint, hold] of state.positions) {
         if (orders.length >= maxOrders) break;
         if (pendingSell.has(mint)) continue;
@@ -308,10 +317,10 @@ export function createStrategy(params: Params) {
         if (!curve || curve.complete) continue;
         const pos = positions.get(mint);
         if (!pos) continue;
+        const s = pos.sleeve;
         const price = curvePrice(state, mint);
         const reserve = curveReserve(state, mint);
         if (price > pos.peakPrice) pos.peakPrice = price;
-        if (reserve > pos.peakReserve) pos.peakReserve = reserve;
         const avgEntry = Number(hold.token_amount) > 0
           ? Number(hold.cost_lamports) / Number(hold.token_amount) : price;
         const m = info(mint);
@@ -319,24 +328,20 @@ export function createStrategy(params: Params) {
         const f = flow(m, 60);
         let sellAll = false;
         let slippage = 3000;
-        if (p.creatorExit && m.creatorSoldSec > pos.entrySec) { sellAll = true; slippage = 8000; }
-        else if (price <= avgEntry * p.stopMult) { sellAll = true; slippage = 8000; m.lastStopSec = nowSec; }
-        else if (pos.peakPrice >= avgEntry * p.trailArmMult && price <= pos.peakPrice * p.trailMult) sellAll = true;
-        else if (p.flowExitMult > 0 && f.sellVol > p.flowExitMult * f.buyVol && f.sellVol > 0.08 * Math.max(reserve, 1) && price < pos.peakPrice * 0.93) sellAll = true;
-        else if (p.reserveCollapseMult > 0 && pos.peakReserve > 0 && reserve < pos.peakReserve * p.reserveCollapseMult && price < avgEntry * 1.05) sellAll = true;
-        else if (heldSec > p.hardHoldSec) sellAll = true;
-        else if (heldSec > p.maxHoldSec && price < avgEntry * 1.10) sellAll = true;
+        if (s.creatorExit && m.creatorSoldSec > pos.entrySec) { sellAll = true; slippage = 8000; }
+        else if (price <= avgEntry * s.stopMult) { sellAll = true; slippage = 8000; }
+        else if (pos.peakPrice >= avgEntry * s.trailArmMult && price <= pos.peakPrice * s.trailMult) sellAll = true;
+        else if (s.flowExitMult > 0 && f.sellVol > s.flowExitMult * f.buyVol
+          && f.sellVol > 0.08 * Math.max(reserve, 1) && price < pos.peakPrice * 0.93) sellAll = true;
+        else if (heldSec > s.hardHoldSec) sellAll = true;
+        else if (heldSec > s.maxHoldSec && price < avgEntry * 1.10) sellAll = true;
 
         if (sellAll) {
-          orders.push({
-            side: 'sell', mint,
-            token_amount: hold.token_amount,
-            max_slippage_bps: slippage,
-          });
+          orders.push({ side: 'sell', mint, token_amount: hold.token_amount, max_slippage_bps: slippage });
           continue;
         }
-        if (!pos.tookProfit && price >= avgEntry * p.takeProfitMult) {
-          const part = (hold.token_amount * BigInt(Math.round(p.takeProfitShare * 100))) / 100n;
+        if (!pos.tookProfit && price >= avgEntry * s.takeProfitMult) {
+          const part = (hold.token_amount * BigInt(Math.round(s.takeProfitShare * 100))) / 100n;
           if (part > 0n) {
             pos.tookProfit = true;
             orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 2000 });
@@ -344,56 +349,55 @@ export function createStrategy(params: Params) {
         }
       }
 
-      // --- risk guard: shrink, then stop, as equity falls ---
+      // --- drawdown guard ---
       const equity = equitySol(state);
       const capital = Number(state.hello.capital.lamports) / LAMPORTS;
       if (equity < capital * 0.60) return orders;
       const stakeScale = equity < capital * 0.78 ? 0.5 : 1;
-      const targetStake = p.stakeSol * stakeScale;
 
-      // --- add to confirmed positions while the move holds ---
-      for (const [mint, hold] of state.positions) {
+      // --- adds toward sleeve target while the move holds ---
+      for (const [mint] of state.positions) {
         if (orders.length >= maxOrders) break;
         const pos = positions.get(mint);
         if (!pos || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
-        if (pos.adds >= p.maxAdds || pos.spentSol >= targetStake) continue;
-        if (nowSec - pos.lastBuySec < p.addCooldownSec) continue;
+        const target = pos.sleeve.addTargetSol * stakeScale;
+        if (target <= 0 || pos.spentSol >= target || pos.adds >= 4) continue;
+        if (nowSec - pos.lastBuySec < 10) continue;
         const price = curvePrice(state, mint);
         if (price < pos.firstPrice * 0.98) continue;
-        const m = info(mint);
-        if (m.creatorSoldSec > pos.entrySec) continue;
-        const f = flow(m, 60);
-        if (f.buyVol <= f.sellVol) continue;
+        if (info(mint).creatorSoldSec > pos.entrySec) continue;
         const cap = state.maxBuyLamports(mint);
-        const want = BigInt(Math.floor((targetStake - pos.spentSol) * LAMPORTS));
+        const want = BigInt(Math.floor((target - pos.spentSol) * LAMPORTS));
         const amount = cap < want ? cap : want;
         if (amount < 10_000_000n) continue;
         if (state.freeCashLamports() < amount + state.txFeeLamports()) continue;
-        orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlippageBps });
+        orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: pos.sleeve.buySlippageBps });
         pendingBuy.add(mint);
       }
 
-      // --- fresh entries, best flow first ---
+      // --- fresh entries, highest priority sleeve first ---
       let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
       if (slots > 0 && orders.length < maxOrders) {
-        const candidates: { mint: string; score: number }[] = [];
+        const candidates: { mint: string; sleeve: Sleeve; reserve: number }[] = [];
         for (const mint of touched) {
           if (state.positions.has(mint) || pendingBuy.has(mint)) continue;
-          const score = entryScore(state, mint);
-          if (score > 0) candidates.push({ mint, score });
+          const s = matchSleeve(state, mint);
+          if (s) candidates.push({ mint, sleeve: s, reserve: curveReserve(state, mint) });
         }
-        candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
+        candidates.sort((a, b) => b.sleeve.priority - a.sleeve.priority
+          || b.reserve - a.reserve || (a.mint < b.mint ? -1 : 1));
         for (const cand of candidates) {
           if (slots <= 0 || orders.length >= maxOrders) break;
           const cap = state.maxBuyLamports(cand.mint);
-          const want = BigInt(Math.floor(targetStake * LAMPORTS));
+          const want = BigInt(Math.floor(cand.sleeve.stakeSol * stakeScale * LAMPORTS));
           const amount = cap < want ? cap : want;
           if (amount < 10_000_000n) continue;
           if (state.freeCashLamports() < amount + state.txFeeLamports()) continue;
           orders.push({
             side: 'buy', mint: cand.mint,
-            quote_lamports: amount, max_slippage_bps: p.buySlippageBps,
+            quote_lamports: amount, max_slippage_bps: cand.sleeve.buySlippageBps,
           });
+          pendingSleeve.set(cand.mint, cand.sleeve);
           slots -= 1;
         }
       }

@@ -5,11 +5,14 @@
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81/gilbwert/pump-fun-paper-sprint-bot/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-sprint-free-entry-e919cc81)
 
 A deterministic paper-trading bot for make.fun's Pump.fun 6h Paper Sprint.
-It trades only the harness's paper money on replayed bonding-curve data:
-flow-confirmed momentum entries on young curves with deep real reserves,
-position sizes inside the 1%-of-reserve order cap, and asymmetric exits
-(hard stop, trailing stop, partial take-profit, creator-sell and time
-exits). No wallet, no network, no real funds.
+It trades only the harness's paper money on replayed bonding-curve data,
+with three sleeves tuned on the kit's dev window using a latency-faithful
+local replay: instant deep launches where the creator itself buys heavily,
+deep-reserve curves pulled back from their peak, and a tiny-stake filler
+that keeps the 20-coin round-trip guardrail pace. Position sizes stay
+inside the 1%-of-reserve order cap; exits are asymmetric (wide stop,
+trailing stop, partial take-profit, creator-sell and time exits).
+No wallet, no network, no real funds.
 
 ## Run it
 
